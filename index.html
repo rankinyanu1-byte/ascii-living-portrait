@@ -179,10 +179,12 @@
 </nav>
 
 <div id="panel">
-  <div class="row"><label>Detail</label><input id="sDetail" type="range" min="54" max="210" step="2" value="132"><span class="val" id="vDetail">132</span></div>
-  <div class="row"><label>Contrast</label><input id="sContrast" type="range" min="0.6" max="2.4" step="0.05" value="1.3"><span class="val" id="vContrast">1.30</span></div>
-  <div class="row"><label>Motion</label><input id="sMotion" type="range" min="0" max="2" step="0.05" value="1"><span class="val" id="vMotion">1.00</span></div>
-  <div class="row"><label>Depth</label><input id="sDepth" type="range" min="0" max="1.2" step="0.05" value="0.55"><span class="val" id="vDepth">0.55</span></div>
+  <div class="row"><label>Detail</label><input id="sDetail" type="range" min="60" max="240" step="4" value="168"><span class="val" id="vDetail">168</span></div>
+  <div class="row"><label>Contrast</label><input id="sContrast" type="range" min="0.6" max="2.4" step="0.05" value="1.15"><span class="val" id="vContrast">1.15</span></div>
+  <div class="row"><label>Sharpen</label><input id="sSharp" type="range" min="0" max="1.5" step="0.05" value="0.8"><span class="val" id="vSharp">0.80</span></div>
+  <div class="row"><label>Clean</label><input id="sBlack" type="range" min="0" max="0.35" step="0.01" value="0.16"><span class="val" id="vBlack">0.16</span></div>
+  <div class="row"><label>Motion</label><input id="sMotion" type="range" min="0" max="2" step="0.05" value="0.75"><span class="val" id="vMotion">0.75</span></div>
+  <div class="row"><label>Depth</label><input id="sDepth" type="range" min="0" max="1.2" step="0.05" value="0.45"><span class="val" id="vDepth">0.45</span></div>
   <div class="row"><label>Chars</label>
     <select id="rampSel">
       <option value="classic">Classic &nbsp;.:-=+*#%@</option>
@@ -210,14 +212,20 @@ const RAMPS = {
   blocks:  ' .:+#@'
 };
 
+// Cell aspect ratio: glyph advance / line height. Keeping rows proportional to this
+// prevents the portrait from being stretched horizontally.
+const CELL_ASPECT = 0.62 / 1.02;
+
 const S = {
   mode: 'ink',         // ink | photo | amber | noir
   ramp: 'classic',
-  inverted: false,
-  detail: 132,         // ASCII columns
-  contrast: 1.30,
-  motion: 1.00,
-  depth: 0.55,
+  inverted: false,     // false: dark areas become bright ink (clear on black)
+  detail: 168,         // ASCII columns
+  contrast: 1.15,
+  sharp: 0.80,         // unsharp mask strength
+  blackPoint: 0.16,    // background cleanup
+  motion: 0.75,
+  depth: 0.45,
   paused: false,
   t: 0,
   reveal: 0,
@@ -240,6 +248,11 @@ let last = performance.now();
 // ============================================================================
 // 2. IMAGE -> ASCII GRID CONVERTER (LUMINANCE + EDGE + COLOR SAMPLING)
 // ============================================================================
+// Keep glyphs readable on phones by capping columns to a minimum character size.
+function effectiveCols() {
+  return Math.max(48, Math.min(Math.round(S.detail), Math.floor(W / (7.5 * 0.62))));
+}
+
 function buildAscii(img) {
   srcImage = img;
   const maxDim = 1400;
@@ -252,51 +265,90 @@ function buildAscii(img) {
   octx.drawImage(img, 0, 0, w, h);
   const data = octx.getImageData(0, 0, w, h).data;
 
-  cols = Math.round(S.detail);
-  rows = Math.max(1, Math.round(cols * (h / w) * 0.52));
+  cols = effectiveCols();
+  rows = Math.max(1, Math.round(cols * (h / w) * CELL_ASPECT));
   const ramp = RAMPS[S.ramp];
   const next = [];
   const cw = w / cols, cellH = h / rows;
+  const total = cols * rows;
 
-  // Sample each cell (average + center/right luminance difference for edge emphasis)
-  const lumGrid = new Float32Array(cols * rows);
+  // Step 1: area-average luminance and colour for each character cell.
+  const lumGrid = new Float32Array(total);
+  const colR = new Float32Array(total), colG = new Float32Array(total), colB = new Float32Array(total);
+  const hist = new Uint32Array(256);
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       const x0 = Math.floor(c * cw), x1 = Math.max(x0 + 1, Math.floor((c + 1) * cw));
       const y0 = Math.floor(r * cellH), y1 = Math.max(y0 + 1, Math.floor((r + 1) * cellH));
-      let sum = 0, n = 0;
+      let sum = 0, sr = 0, sg = 0, sb = 0, n = 0;
       const stepX = Math.max(1, Math.floor((x1 - x0) / 4));
       const stepY = Math.max(1, Math.floor((y1 - y0) / 4));
       for (let y = y0; y < y1; y += stepY) {
         for (let x = x0; x < x1; x += stepX) {
           const i = (y * w + x) * 4;
           sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+          sr += data[i]; sg += data[i + 1]; sb += data[i + 2];
           n++;
         }
       }
-      lumGrid[r * cols + c] = sum / Math.max(1, n) / 255;
+      const k = r * cols + c;
+      const l = sum / Math.max(1, n) / 255;
+      lumGrid[k] = l;
+      colR[k] = sr / Math.max(1, n);
+      colG[k] = sg / Math.max(1, n);
+      colB[k] = sb / Math.max(1, n);
+      hist[Math.min(255, Math.floor(l * 255))]++;
+    }
+  }
+
+  // Step 2: auto-levels from the photo's own 1st–99th percentile so every photo
+  // uses the full character ramp instead of washing out into one dense glyph.
+  let acc = 0, lo = 0, hi = 1;
+  for (let b = 0; b < 256; b++) { acc += hist[b]; if (acc >= total * 0.01) { lo = b / 255; break; } }
+  acc = 0;
+  for (let b = 0; b < 256; b++) { acc += hist[b]; if (acc >= total * 0.99) { hi = b / 255; break; } }
+  if (hi - lo < 0.18) { const mid = (hi + lo) / 2; lo = mid - 0.09; hi = mid + 0.09; }
+  const span = hi - lo;
+
+  const toneGrid = new Float32Array(total);
+  for (let k = 0; k < total; k++) {
+    let t = clamp((lumGrid[k] - lo) / span);
+    t = clamp((t - 0.5) * S.contrast + 0.5);
+    toneGrid[k] = t;
+  }
+
+  // Step 3: 3x3 unsharp mask — brings out eyes, hair and fine contours.
+  const sharpGrid = new Float32Array(total);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      let sum = 0, n = 0;
+      for (let dr = -1; dr <= 1; dr++) {
+        const rr = r + dr; if (rr < 0 || rr >= rows) continue;
+        for (let dc = -1; dc <= 1; dc++) {
+          const cc = c + dc; if (cc < 0 || cc >= cols) continue;
+          sum += toneGrid[rr * cols + cc]; n++;
+        }
+      }
+      const t = toneGrid[r * cols + c];
+      const blur = sum / n;
+      sharpGrid[r * cols + c] = clamp(t + (t - blur) * S.sharp * 1.9);
     }
   }
 
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
-      const x0 = Math.floor(c * cw), y0 = Math.floor(r * cellH);
-      const i = (Math.min(h - 1, y0) * w + Math.min(w - 1, x0)) * 4;
-      const R = data[i], G = data[i + 1], B = data[i + 2];
-      let lum = lumGrid[r * cols + c];
-      lum = clamp((lum - 0.5) * S.contrast + 0.5);
-      const lx = lumGrid[r * cols + Math.min(cols - 1, c + 1)];
-      const ly = lumGrid[Math.min(rows - 1, r + 1) * cols + c];
-      const edge = Math.min(1, Math.abs(lum - lx) + Math.abs(lum - ly)) * 0.55;
-      let val = S.inverted ? 1 - lum : lum;
-      val = clamp(val + edge * 0.16);
-      const ci = Math.min(ramp.length - 1, Math.floor(val * (ramp.length - 0.001)));
+      const k = r * cols + c;
+      // Dark ink becomes bright characters on the black canvas by default.
+      let val = S.inverted ? sharpGrid[k] : 1 - sharpGrid[k];
+      val = clamp((val - S.blackPoint) / (1 - S.blackPoint)); // clean black point keeps the backdrop uncluttered
+      const ci = Math.min(ramp.length - 1, Math.floor(Math.pow(val, 0.95) * (ramp.length - 0.001)));
       const ch = ramp[ci];
-      if (ch === ' ') continue;
+      if (ch === ' ' || val < 0.06) continue;
       const x = c - (cols - 1) / 2;
       const y = r - (rows - 1) / 2;
+      const edge = Math.abs(sharpGrid[k] - toneGrid[k]);
       const z = (val - 0.5) * S.depth * 2.4 + edge * 0.7;
-      next.push({ ch, r: R, g: G, b: B, x, y, z, lum: val, seed: ((r * 73 + c * 151) % 997) / 997 });
+      next.push({ ch, r: colR[k], g: colG[k], b: colB[k], x, y, z, lum: val, seed: ((r * 73 + c * 151) % 997) / 997 });
     }
   }
   cells = next;
@@ -305,7 +357,7 @@ function buildAscii(img) {
 
 function computeLayout() {
   if (!cols || !rows) return;
-  baseFs = Math.min(W / (cols * 0.62), H / (rows * 1.06)) * 0.94 * S.zoom;
+  baseFs = Math.min(W / (cols * 0.62), H / (rows * 1.02)) * 0.98 * S.zoom;
 }
 
 function loadImage(src, label) {
@@ -327,23 +379,23 @@ function loadImage(src, label) {
 // 3. LIVING ASCII RENDERER (POINTER TILT, PERSPECTIVE, WAVE & REVEAL)
 // ============================================================================
 function colorFor(cell, depthShade) {
-  const L = cell.lum;
+  const L = cell.lum; // ink density: 0 = empty, 1 = deepest shadow / brightest glyph
   if (S.mode === 'ink') {
-    const v = Math.round((205 + 50 * L) * depthShade);
-    return `rgb(${v},${Math.round(v * 0.95)},${Math.round(v * 0.90)})`;
+    const v = Math.round((195 + 60 * L) * depthShade);
+    return `rgb(${v},${Math.round(v * 0.96)},${Math.round(v * 0.92)})`;
   }
   if (S.mode === 'amber') {
-    const v = depthShade * (0.45 + 0.65 * L);
+    const v = depthShade * (0.52 + 0.62 * L);
     return `rgb(${Math.min(255, Math.round(255 * v))},${Math.min(255, Math.round(174 * v))},${Math.min(255, Math.round(82 * v))})`;
   }
   if (S.mode === 'noir') {
-    const v = Math.round((245 * (1.12 - L * 0.82)) * depthShade);
-    const c = clamp(v, 0, 255);
+    const c = clamp(Math.round(245 * (0.30 + 0.74 * L) * depthShade), 0, 255);
     return `rgb(${c},${c},${Math.min(255, c + 6)})`;
   }
-  // photo color, gently lifted & depth-shaded
-  const k = depthShade * (0.72 + 0.55 * L);
-  return `rgb(${Math.min(255, Math.round(cell.r * k))},${Math.min(255, Math.round(cell.g * k))},${Math.min(255, Math.round(cell.b * k))})`;
+  // photo colour: gamma-lift shadows so dark hair/eyes stay legible on black
+  const k = depthShade * (0.58 + 0.72 * L);
+  const lift = v => Math.min(255, Math.round(255 * Math.pow(clamp(v / 255), 0.72) * k));
+  return `rgb(${lift(cell.r)},${lift(cell.g)},${lift(cell.b)})`;
 }
 
 function render(now) {
@@ -413,8 +465,8 @@ function render(now) {
       }
     }
 
-    const depthShade = clamp(0.80 + (z2 / (baseFs * 4)) * 0.24 + glow * 0.28, 0.62, 1.25);
-    const alpha = appear * (0.42 + 0.58 * c.lum + glow * 0.2);
+    const depthShade = clamp(0.84 + (z2 / (baseFs * 4)) * 0.18 + glow * 0.24, 0.68, 1.20);
+    const alpha = appear * (0.28 + 0.72 * c.lum + glow * 0.2);
     const aBin = Math.min(7, Math.round(alpha * 7));
     const sBin = Math.min(5, Math.round(depthShade * 8));
     const key = colorFor(c, sBin / 8) + '|' + aBin;
@@ -423,8 +475,8 @@ function render(now) {
     arr.push(c.ch, X, Y);
   }
 
-  const fontSize = Math.max(4.5, baseFs * 0.97);
-  ctx.font = `600 ${fontSize.toFixed(1)}px "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace`;
+  const fontSize = Math.max(4.5, baseFs * 0.99);
+  ctx.font = `700 ${fontSize.toFixed(1)}px "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace`;
   for (const [key, arr] of buckets) {
     const [col, aBin] = key.split('|');
     ctx.fillStyle = col;
@@ -445,6 +497,7 @@ function resize() {
   W = innerWidth; H = innerHeight;
   cv.width = W * DPR; cv.height = H * DPR;
   computeLayout();
+  if (srcImage && cols !== effectiveCols()) buildAscii(srcImage);
 }
 addEventListener('resize', resize);
 resize();
@@ -536,6 +589,8 @@ function bindSlider(id, key, fmt, rebuild) {
 }
 bindSlider('Detail', 'detail', v => String(Math.round(v)), true);
 bindSlider('Contrast', 'contrast', v => v.toFixed(2), true);
+bindSlider('Sharp', 'sharp', v => v.toFixed(2), true);
+bindSlider('Black', 'blackPoint', v => v.toFixed(2), true);
 bindSlider('Motion', 'motion', v => v.toFixed(2), false);
 bindSlider('Depth', 'depth', v => v.toFixed(2), true);
 document.getElementById('rampSel').addEventListener('change', e => {
